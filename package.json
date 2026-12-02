@@ -20,7 +20,8 @@
     "build:win": "electron-builder --win nsis --x64 --publish never",
     "prebuild:dir": "node scripts/prepare-tor.mjs",
     "build:dir": "electron-builder --win --x64 --dir --publish never",
-    "smoke:packaged": "node scripts/smoke.mjs --packaged"
+    "smoke:packaged": "node scripts/smoke.mjs --packaged",
+    "test:site": "node --test website/tests/*.test.mjs"
   },
   "devDependencies": {
     "electron": "45.5.0",

@@ -80,6 +80,7 @@ For optional Tor mode in development, run `npm run prepare:tor` once. Windows bu
 ```sh
 npm run check
 npm test
+npm run test:site
 npm run smoke
 npm run build:win
 npm run smoke:packaged

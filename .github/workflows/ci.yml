@@ -25,6 +25,8 @@ jobs:
         run: npm run check
       - name: Test browser core
         run: npm test
+      - name: Test the download website
+        run: npm run test:site
       - name: Smoke-test the source app with embedded Chromium
         run: npm run smoke
       - name: Package the per-user Windows installer
