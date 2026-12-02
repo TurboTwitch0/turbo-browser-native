@@ -30,6 +30,7 @@ if (process.versions.electron && process.env.TURBO_SHELL_FIXTURE === '1') {
       command:async(action,payload={})=>{
         calls.push({action,payload});
         if(action==='set-overlay')state={...state,overlayOpen:payload.open};
+        if(action==='set-address-popup')state={...state,addressPopupHeight:payload.height};
         if(action==='mute-tab')state={...state,tabs:state.tabs.map(tab=>tab.id===payload.id?{...tab,muted:payload.muted}:tab)};
         return state;
       },onState:callback=>{listener=callback;},onShortcut:()=>{}
@@ -64,6 +65,65 @@ if (process.versions.electron && process.env.TURBO_SHELL_FIXTURE === '1') {
         const next=window.__fixture.state();next.tabs[0].loading=true;next.tabs[0].title='Loading Alpha';window.__fixture.update(next);
         return document.querySelector('.tab')===window.__alpha&&window.__alpha.querySelector('.tab-title').textContent==='Loading Alpha';
       })()`),true,'tab state changes update the existing node');
+      const suggestions=await run(`(async()=>{
+        window.__beforeSuggestions=structuredClone(window.__fixture.state());
+        const next=window.__fixture.state();
+        next.tabs.push({id:'match-open',title:'Match open page',url:'https://example.test/match-open',private:false},{id:'match-secret',title:'Match secret page',url:'https://example.test/match-secret',private:true,privateMode:'device'});
+        next.bookmarks=[{title:'Match saved page',url:'https://example.test/match-saved'}];
+        next.history=[{title:'Match historical page',url:'https://example.test/match-history',visitedAt:Date.now()},{title:'Match unsafe',url:'javascript:alert(1)',visitedAt:Date.now()}];
+        window.__fixture.update(next);
+        const input=document.getElementById('address');input.focus();input.value='match';input.dispatchEvent(new Event('input',{bubbles:true}));
+        await new Promise(resolve=>setTimeout(resolve,15));
+        const rows=Array.from(document.querySelectorAll('.address-option')).map(row=>row.textContent);
+        const height=document.getElementById('address-suggestions').getBoundingClientRect().height;
+        input.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+        const selected=input.getAttribute('aria-activedescendant');
+        input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+        await new Promise(resolve=>setTimeout(resolve,15));
+        return {rows,height,selected,hidden:document.getElementById('address-suggestions').hidden,calls:window.__fixture.calls()};
+      })()`);
+      assert.equal(suggestions.rows.length,3);assert.ok(suggestions.rows.some(row=>row.includes('Switch to tab')));
+      assert.ok(suggestions.rows.some(row=>row.includes('Bookmark')));assert.ok(suggestions.rows.some(row=>row.includes('History')));
+      assert.ok(suggestions.rows.every(row=>!row.includes('secret')&&!row.includes('javascript:')),'regular suggestions omit private tabs and unsupported URLs');
+      assert.ok(suggestions.height>100&&suggestions.height<=330);assert.equal(suggestions.selected,'address-option-0');assert.equal(suggestions.hidden,true);
+      assert.ok(suggestions.calls.some(call=>call.action==='switch-tab'&&call.payload.id==='match-open'),'Enter switches to selected open tab');
+      assert.ok(suggestions.calls.some(call=>call.action==='set-address-popup'&&call.payload.height===Math.ceil(suggestions.height)),'native page reserves rounded-up visible popup height');
+      assert.equal(suggestions.calls.at(-2)?.payload.height===0||suggestions.calls.some(call=>call.action==='set-address-popup'&&call.payload.height===0),true);
+      const popupDismissal=await run(`(()=>{
+        const input=document.getElementById('address');input.focus();input.value='match';input.dispatchEvent(new Event('input',{bubbles:true}));
+        const stale=structuredClone(window.__fixture.state());stale.addressPopupHeight=0;stale.addressPopupEpoch=0;window.__fixture.update(stale);
+        const staleKeepsVisible=!document.getElementById('address-suggestions').hidden;
+        const dismiss={...stale,addressPopupEpoch:1};window.__fixture.update(dismiss);
+        const externalDismissed=document.getElementById('address-suggestions').hidden&&input.getAttribute('aria-expanded')==='false';
+        input.value='match';input.dispatchEvent(new Event('input',{bubbles:true}));window.__fixture.update(stale);
+        const lateKeepsVisible=!document.getElementById('address-suggestions').hidden;
+        window.__fixture.update({...stale,addressPopupEpoch:2});
+        return {staleKeepsVisible,externalDismissed,lateKeepsVisible,finalHidden:document.getElementById('address-suggestions').hidden};
+      })()`);
+      assert.deepEqual(popupDismissal,{staleKeepsVisible:true,externalDismissed:true,lateKeepsVisible:true,finalHidden:true},'engine dismissal epochs close unchanged-URL popups while stale height replies do not');
+      const privateSuggestions=await run(`(async()=>{
+        const next=window.__fixture.state();Object.assign(next.tabs[0],{private:true,privateMode:'device'});
+        next.tabs.push({id:'match-other-tor',title:'Match Tor secret',url:'https://example.test/match-tor',private:true,privateMode:'tor'});window.__fixture.update(next);
+        const input=document.getElementById('address');input.focus();input.value='match';input.dispatchEvent(new Event('input',{bubbles:true}));
+        const rows=Array.from(document.querySelectorAll('.address-option')).map(row=>row.textContent);
+        input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+        await new Promise(resolve=>setTimeout(resolve,10));return {rows,hidden:document.getElementById('address-suggestions').hidden,expanded:input.getAttribute('aria-expanded')};
+      })()`);
+      assert.equal(privateSuggestions.rows.length,2);assert.ok(privateSuggestions.rows.some(row=>row.includes('Match secret page')));
+      assert.ok(privateSuggestions.rows.some(row=>row.includes('Match saved page')));
+      assert.ok(privateSuggestions.rows.every(row=>!row.includes('historical')&&!row.includes('open page')&&!row.includes('Tor secret')),'private suggestions isolate history and other browsing modes');
+      assert.equal(privateSuggestions.hidden,true);assert.equal(privateSuggestions.expanded,'false');
+      const pinned=await run(`(async()=>{
+        const next=window.__beforeSuggestions;Object.assign(next.tabs[0],{pinned:true,audible:true,loading:false});window.__fixture.update(next);
+        const node=document.querySelector('.tab');node.focus();
+        const audioLabel=node.getAttribute('aria-label');
+        node.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',altKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+        node.querySelector('.tab-mute').click();await new Promise(resolve=>setTimeout(resolve,10));
+        return {width:node.getBoundingClientRect().width,audioLabel,label:node.getAttribute('aria-label'),titleHidden:getComputedStyle(node.querySelector('.tab-title')).display,calls:window.__fixture.calls()};
+      })()`);
+      assert.equal(pinned.width,76);assert.equal(pinned.titleHidden,'none');assert.match(pinned.label,/pinned/);assert.match(pinned.audioLabel,/playing audio/);assert.match(pinned.label,/muted/);
+      assert.ok(pinned.calls.some(call=>call.action==='move-tab'&&call.payload.id==='alpha'&&call.payload.index===1));
+      assert.ok(pinned.calls.some(call=>call.action==='mute-tab'&&call.payload.id==='alpha'&&call.payload.muted===true));
       const privacy=await run(`(()=>{
         const next=window.__fixture.state();Object.assign(next.tabs[0],{private:true,privateMode:'tor',networkStatus:'connecting',loading:false,favicon:'https://example.test/favicon.png'});window.__fixture.update(next);
         const chrome=document.querySelector('.chrome').getBoundingClientRect();const notice=document.getElementById('private-notice').getBoundingClientRect();
@@ -88,8 +148,18 @@ if (process.versions.electron && process.env.TURBO_SHELL_FIXTURE === '1') {
       win.setContentSize(900,650);
       const narrowGeometry=await run('({chrome:document.querySelector(".chrome").getBoundingClientRect().bottom,notice:document.getElementById("private-notice").getBoundingClientRect().bottom,toolbar:document.querySelector(".toolbar").getBoundingClientRect().bottom})');
       assert.equal(narrowGeometry.chrome,106);assert.equal(narrowGeometry.toolbar,106);assert.ok(narrowGeometry.notice<=44);
+      const findPanel=await run(`(async()=>{
+        document.querySelector('.page-tool').click();await new Promise(resolve=>setTimeout(resolve,20));
+        const visible=!document.getElementById('findbar').hidden&&document.getElementById('overlay').hidden;
+        const next=window.__fixture.state();next.findResult={matches:3,activeMatchOrdinal:1};window.__fixture.update(next);
+        const count=document.getElementById('find-count').textContent;
+        next.findResult=null;window.__fixture.update(next);const cleared=document.getElementById('find-count').textContent;
+        next.activeId='beta';window.__fixture.update(next);
+        return {visible,count,cleared,hiddenAfterSwitch:document.getElementById('findbar').hidden,address:document.getElementById('address').value};
+      })()`);
+      assert.equal(findPanel.visible,true,'Find opens above the page after closing settings');assert.equal(findPanel.count,'1/3');assert.equal(findPanel.cleared,'');assert.equal(findPanel.hiddenAfterSwitch,true);assert.equal(findPanel.address,'');
       assert.equal(networkRequests,0,'renderer never fetches a private or arbitrary favicon URL');
-      console.log('Renderer checks passed: tab identity/focus, private/Tor status gates, chrome geometry, target IDs, settings zoom, no remote favicon requests.');
+      console.log('Renderer checks passed: tab identity/focus, local suggestions, private-mode filtering, keyboard selection/reorder, pinned/audio controls, truthful Tor states, chrome geometry, find/settings, no remote requests.');
       win.destroy();app.exit(0);
     } catch(error) {
       console.error(error.stack||error);win?.destroy();app.exit(1);

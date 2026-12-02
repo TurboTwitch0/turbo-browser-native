@@ -58,6 +58,27 @@ test('Tor startup timeout terminates only the owned daemon and never returns a d
   assert.equal(f.events.at(-1).state, 'error');
 });
 
+test('Late Tor bootstrap output cannot replace a timeout or failure with a connecting status', async t => {
+  const f = await fixture(t, { startupTimeoutMs: 15 });
+  await assert.rejects(f.manager.connect(), /could not connect/);
+  const eventCount = f.events.length;
+  f.child.stdout.write('[notice] Bootstrapped 80%: stale progress\n[notice] Bootstrapped 100%: stale completion\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.events.length, eventCount);
+  assert.equal(f.manager.port, null);
+  assert.equal(f.events.at(-1).state, 'error');
+});
+
+test('Successful Tor bootstrap cannot regress to a lower progress report', async t => {
+  const f = await fixture(t);
+  const pending = f.manager.connect(); await waitForSpawn(f);
+  f.child.stdout.write('[notice] Bootstrapped 100%: done\n');
+  await pending;
+  f.child.stdout.write('[notice] Bootstrapped 75%: old buffered report\n');
+  assert.equal(f.events.at(-1).state, 'connected');
+  assert.equal(f.manager.port, 23456);
+});
+
 test('Tor early exit and spawn failures reject without a fallback connection', async t => {
   const f = await fixture(t);
   const pending = f.manager.connect(); await waitForSpawn(f);
@@ -88,4 +109,33 @@ test('Tor archive validation rejects absolute paths, traversal, drive paths and 
 
 test('Tor can allocate an available nonprivileged loopback port', async () => {
   const port = await allocateLoopbackPort(); assert.ok(port >= 1024 && port <= 65535);
+});
+
+test('Tor download stops reading as soon as a streamed or declared size exceeds its bound', async () => {
+  const { readBoundedArchive } = await import('../scripts/prepare-tor.mjs');
+  const bytes = await readBoundedArchive(new Response(new Uint8Array([1, 2, 3])), 3);
+  assert.deepEqual(bytes, Buffer.from([1, 2, 3]));
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(4)); },
+    cancel() { cancelled = true; }
+  });
+  await assert.rejects(readBoundedArchive(new Response(body), 3), /size limit/);
+  assert.equal(cancelled, true);
+  await assert.rejects(readBoundedArchive(new Response('1234', { headers: { 'content-length': '4' } }), 3), /size limit/);
+});
+
+test('Tor preparation rejects linked cache directories before reading or writing outside its project', async t => {
+  const { prepareTor } = await import('../scripts/prepare-tor.mjs');
+  const f = await fixture(t);
+  const root = path.dirname(f.manager.executablePath);
+  const project = path.join(root, 'project');
+  const outside = path.join(root, 'outside');
+  await fs.mkdir(path.join(project, '.vendor'), { recursive: true });
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, 'keep.txt'), 'untouched');
+  await fs.symlink(outside, path.join(project, '.vendor', 'cache'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(prepareTor(project), /never links/);
+  assert.equal(await fs.readFile(path.join(outside, 'keep.txt'), 'utf8'), 'untouched');
+  assert.deepEqual(await fs.readdir(outside), ['keep.txt']);
 });

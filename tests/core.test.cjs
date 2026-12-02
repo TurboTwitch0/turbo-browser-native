@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { NEW_TAB, safeWebURL, normalizeAddress, sanitizeStore, sanitizeSettings, isTrustedIPC, startupURLs, rasterDataURL, configureTorProxy } = require('../desktop/core.cjs');
+const { NEW_TAB, safeWebURL, normalizeAddress, sanitizeStore, sanitizeSettings, isTrustedIPC, startupURLs, startupPlan, rasterDataURL, configureTorProxy } = require('../desktop/core.cjs');
 
 test('addresses load as URLs while phrases use the chosen search engine', () => {
   assert.equal(normalizeAddress('example.com/path?q=a#b'), 'https://example.com/path?q=a#b');
@@ -75,6 +75,27 @@ test('favicon bridge only emits bounded raster data with matching image signatur
   assert.equal(rasterDataURL(Buffer.from('<html>payload</html>'), 'image/png'), '');
   assert.equal(rasterDataURL(Buffer.alloc(65537), 'image/png'), '');
   assert.equal(rasterDataURL(null, 'image/png'), '');
+});
+
+test('session restoration retains pinned order and selected regular tab without private metadata', () => {
+  const value = {tabs:[
+    {url:'https://example.test/regular', active:true},
+    {url:'https://example.test/private', private:true, pinned:true, active:true},
+    {url:'https://example.test/pin-one', pinned:true},
+    {url:'https://example.test/pin-two', pinned:true, active:true},
+    {url:'javascript:evil', pinned:true, active:true}
+  ]};
+  assert.deepEqual(startupPlan(value), [
+    {url:'https://example.test/pin-one', pinned:true, active:false},
+    {url:'https://example.test/pin-two', pinned:true, active:false},
+    {url:'https://example.test/regular', pinned:false, active:true}
+  ]);
+  assert.equal(sanitizeStore(value).tabs.filter(tab => tab.active).length, 1);
+  assert.deepEqual(startupPlan({tabs:[{url:'https://example.test/unselected'},{url:'https://example.test/pin',pinned:true}]}), [
+    {url:'https://example.test/pin',pinned:true,active:true},
+    {url:'https://example.test/unselected',pinned:false,active:false}
+  ]);
+  assert.deepEqual(startupPlan(value, true), [{url:NEW_TAB,pinned:false,active:true}]);
 });
 
 test('Tor session setup uses one SOCKS5 endpoint with no direct or implicit loopback bypass', async () => {

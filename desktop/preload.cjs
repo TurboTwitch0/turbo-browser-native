@@ -6,7 +6,7 @@ const actions = new Set([
   'reload', 'stop', 'home', 'bookmark', 'remove-bookmark', 'clear-history', 'settings',
   'set-overlay', 'open-download', 'clear-downloads', 'zoom-in', 'zoom-out', 'zoom-reset',
   'find', 'stop-find', 'minimize', 'maximize', 'close-window', 'reopen-tab', 'focus-page',
-  'mute-tab', 'duplicate-tab', 'tab-menu'
+  'mute-tab', 'duplicate-tab', 'tab-menu', 'pin-tab', 'move-tab', 'set-address-popup'
 ]);
 
 function subscribe(channel, callback) {

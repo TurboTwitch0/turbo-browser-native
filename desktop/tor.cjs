@@ -80,10 +80,12 @@ class TorManager {
     return new Promise((resolve, reject) => {
       let settled = false;
       let connected = false;
+      let ended = false;
       let lastNotice = '';
       const rejectOnce = error => {
         if (settled) return;
         settled = true;
+        ended = true;
         clearTimeout(timer);
         this.rejectStartup = null;
         reject(error);
@@ -102,9 +104,9 @@ class TorManager {
         this.child = child;
       } catch (error) { rejectOnce(new Error(`The bundled Tor process could not start: ${error.message}`)); return; }
       const readLine = line => {
-        if (generation !== this.generation) return;
+        if (generation !== this.generation || ended) return;
         const match = /Bootstrapped\s+(\d+)%/i.exec(line);
-        if (match) {
+        if (match && !settled) {
           const progress = Math.max(0, Math.min(100, Number(match[1])));
           if (progress < 100) this.status('connecting', progress, `Connecting to Tor… ${progress}%`);
           else if (!settled) {
@@ -133,6 +135,7 @@ class TorManager {
       child.once('error', error => {
         const failure = new Error(`Tor process error: ${error.message}`);
         if (connected && generation === this.generation) {
+          ended = true;
           this.stopOwnedChild();
           this.status('error', 0, failure.message);
         } else rejectOnce(failure);
@@ -140,6 +143,7 @@ class TorManager {
       child.once('exit', (code, signal) => {
         clearTimeout(timer);
         if (generation !== this.generation) return;
+        ended = true;
         if (this.child === child) this.child = null;
         this.port = null;
         const detail = lastNotice ? ` ${lastNotice}` : '';

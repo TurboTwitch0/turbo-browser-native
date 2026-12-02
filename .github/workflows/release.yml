@@ -44,6 +44,8 @@ jobs:
         run: npm run build:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Verify the packaged Chromium browser before release
+        run: npm run smoke:packaged
       - name: Write SHA-256 checksums
         shell: pwsh
         run: |
@@ -70,6 +72,9 @@ jobs:
             artifacts/SHA256SUMS.txt
           body: |
             Download TurboBrowser.exe and open it once to install for your Windows user. The browser opens when installation finishes.
+            This update adds pinned and reorderable tabs, local address suggestions, audio controls, and better page context menus.
+            Session restoration selects your last regular tab and leaves background tabs unloaded until selected. A second launch focuses the existing browser.
+            The embedded engine is updated to Electron 45.5.0 / Chromium 156.0.8078.109, and the optional Tor client to 0.4.9.17.
             After that, launch TurboBrowser from its desktop or Start menu shortcut. The installed app avoids unpacking a portable bundle on every launch.
             No ZIP extraction, multi-step setup wizard, or administrator installation is required.
             The download page cannot run software automatically; you open the downloaded file yourself.
@@ -77,4 +82,4 @@ jobs:
             SHA256SUMS.txt contains the checksum for TurboBrowser.exe.
             Optional Tor private tabs use the bundled Tor network client; regular and ordinary private tabs connect directly.
             Tor can be slower, your network can see Tor use, and this Chromium app does not provide Tor Browser's full anonymity protections.
-            Automated smoke tests exercise the source application; they do not run the packaged installer.
+            Automated smoke tests exercise both the source application and the packaged Chromium browser before publishing. They do not install the generated installer.

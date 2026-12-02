@@ -27,7 +27,7 @@
       <button id="home" class="icon-button home-button" title="New tab page" aria-label="Home">⌂</button>
       <form id="address-form" class="address-wrap">
         <span id="site-info" title="New tab" aria-label="Connection information">✦</span>
-        <input id="address" aria-label="Search or enter website address" autocomplete="off" spellcheck="false" placeholder="Search or enter an address">
+        <input id="address" role="combobox" aria-label="Search or enter website address" aria-autocomplete="list" aria-controls="address-options" aria-expanded="false" autocomplete="off" spellcheck="false" placeholder="Search or enter an address">
         <span id="private-label" title="Temporary session. History stays off this device; websites and your network can still see activity." hidden>DEVICE PRIVATE</span>
         <button type="button" id="bookmark" class="icon-button" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark this page">☆</button>
       </form>
@@ -37,6 +37,11 @@
     </div>
     <div id="load-progress" class="load-progress" hidden></div>
   </header>
+
+  <section id="address-suggestions" class="address-suggestions" hidden aria-label="Local address suggestions">
+    <div id="address-options" role="listbox" aria-label="Matching tabs, bookmarks and history"></div>
+    <p class="suggestions-note">Suggestions from this browser · nothing sent while you type</p>
+  </section>
 
   <main id="newtab" class="newtab">
     <div class="topline"><span><i class="status-dot"></i> YOUR SPACE ON THE WEB</span><time id="clock"></time></div>
@@ -68,7 +73,7 @@
       <button data-panel="bookmarks">☆ &nbsp; Bookmarks</button><button data-panel="history">↶ &nbsp; History</button><button data-panel="downloads">↓ &nbsp; Downloads</button><button data-panel="settings">⚙ &nbsp; Settings</button>
       <button id="private-tab" class="private-action">◈ &nbsp; Device-private tab <kbd>Ctrl Shift N</kbd></button>
       <button id="tor-private-tab" class="tor-action" title="Route this tab through Tor. Your network can still see Tor in use; this is not the full Tor Browser.">◎ &nbsp; Tor private tab</button>
-      <p class="panel-version">TurboBrowser <span id="app-version">0.3.0</span></p>
+      <p class="panel-version">TurboBrowser <span id="app-version">0.4.0</span></p>
     </aside>
     <div class="panel-main"><div class="panel-top"><span id="panel-eyebrow" class="eyebrow">YOUR COLLECTION</span><button id="close-panel" class="icon-button" aria-label="Close panel">×</button></div><h1 id="panel-title">Bookmarks</h1><p id="panel-description"></p><input id="panel-search" type="search" placeholder="Filter your bookmarks" aria-label="Filter panel items"><div id="panel-content"></div></div>
   </section>

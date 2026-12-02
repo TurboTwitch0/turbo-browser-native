@@ -1,12 +1,12 @@
 'use strict';
 
-const { app, BrowserWindow, WebContentsView, ipcMain, Menu, dialog, shell, session, nativeTheme } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, Menu, dialog, shell, session, nativeTheme, clipboard } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
-const { NEW_TAB, safeWebURL, normalizeAddress, sanitizeSettings, sanitizeStore, isTrustedIPC, startupURLs, rasterDataURL, configureTorProxy } = require('./core.cjs');
+const { NEW_TAB, safeWebURL, normalizeAddress, sanitizeSettings, sanitizeStore, isTrustedIPC, startupPlan, rasterDataURL, configureTorProxy } = require('./core.cjs');
 const { createProfileRepository } = require('./profile.cjs');
 
 const smokeMode = process.argv.includes('--smoke-test');
@@ -14,6 +14,9 @@ if (process.env.TURBO_PROFILE_DIR && path.isAbsolute(process.env.TURBO_PROFILE_D
 else if (smokeMode) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'turbobrowser-smoke-')));
 app.setName('TurboBrowser');
 app.enableSandbox();
+// A second normal launch focuses the existing browser instead of racing its
+// profile writes. Smoke runs use independent, isolated test profiles.
+if (!smokeMode && !app.requestSingleInstanceLock()) app.exit(0);
 
 const shellURL = pathToFileURL(path.join(__dirname, 'shell.html')).href;
 const profilePath = path.join(app.getPath('userData'), 'browser.json');
@@ -25,7 +28,11 @@ const configuredSessions = new WeakSet();
 let store = sanitizeStore(null);
 let win;
 let activeId;
+let lastRegularId;
 let overlayOpen = false;
+let addressPopupHeight = 0;
+let addressPopupEpoch = 0;
+let restoringSession = false;
 let persistTimer;
 let shutdown = false;
 let storageError = '';
@@ -130,11 +137,13 @@ function loadProfile() {
 
 function persist() {
   clearTimeout(persistTimer);
+  const regularTabs = tabs.filter(tab => !tab.private);
+  const selected = regularTabs.find(tab => tab.id === lastRegularId) || regularTabs[0];
   const snapshot = {
     settings: store.settings,
     bookmarks: store.bookmarks,
     history: store.history,
-    tabs: store.settings.restoreSession ? tabs.filter(tab => !tab.private).map(tab => ({ url: tab.url })) : []
+    tabs: store.settings.restoreSession ? regularTabs.map(tab => ({ url: tab.url, ...(tab.pinned ? {pinned:true} : {}), ...(tab === selected ? {active:true} : {}) })) : []
   };
   storageError = profileRepository.save(snapshot).message;
   broadcast();
@@ -153,6 +162,7 @@ function tabState(tab) {
     id: tab.id, title: tab.title, url: tab.url, private: tab.private,
     loading: tab.loading, error: tab.error || '',
     favicon: tab.favicon || '', muted: contents ? contents.isAudioMuted() : Boolean(tab.muted), suspended: Boolean(tab.lazy),
+    pinned: Boolean(tab.pinned), audible: Boolean(contents?.isCurrentlyAudible()),
     privateMode: tab.privateMode, networkStatus: tab.networkStatus, torProgress: tab.privateMode === 'tor' ? torProgress : 0,
     canGoBack: Boolean(contents?.navigationHistory.canGoBack()),
     canGoForward: Boolean(contents?.navigationHistory.canGoForward()),
@@ -167,12 +177,13 @@ function state() {
     settings: store.settings,
     versions: { app: app.getVersion(), electron: process.versions.electron, chromium: process.versions.chrome },
     isMaximized: Boolean(win && !win.isDestroyed() && win.isMaximized()),
-    storageError, findResult, overlayOpen
+    storageError, findResult, overlayOpen, addressPopupHeight, addressPopupEpoch
   };
 }
 function broadcast() {
   if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('turbo:state', state());
 }
+function dismissAddressPopup() { addressPopupHeight = 0; ++addressPopupEpoch; }
 function layout() {
   if (!win || win.isDestroyed()) return;
   const [width, height] = win.getContentSize();
@@ -180,7 +191,7 @@ function layout() {
     if (!tab.view) continue;
     const visible = tab.id === activeId && tab.url !== NEW_TAB && !tab.error && !overlayOpen;
     tab.view.setVisible(visible);
-    if (visible) tab.view.setBounds({ x: 0, y: 106, width, height: Math.max(0, height - 106) });
+    if (visible) { const top = 106 + addressPopupHeight; tab.view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) }); }
   }
 }
 function shortcut(name) {
@@ -211,8 +222,9 @@ function bindShortcuts(contents) {
     else if (primary && key === '0') zoom(0, true);
     else if (primary && key === 'tab') cycleTab(input.shift ? -1 : 1);
     else if (primary && /^[1-9]$/.test(key)) { const tab = tabs[key === '9' ? tabs.length - 1 : Number(key) - 1]; if (tab) switchTab(tab.id); }
-    else if (input.alt && key === 'arrowleft') goHistory('back');
-    else if (input.alt && key === 'arrowright') goHistory('forward');
+    else if (input.alt && !input.shift && key === 'arrowleft') goHistory('back');
+    else if (input.alt && !input.shift && key === 'arrowright') goHistory('forward');
+    else if (input.alt && key === 'home') navigateTab(currentTab(), NEW_TAB);
     else if (key === 'f5') reloadCurrent(input.shift);
     else if (key === 'f11') win.setFullScreen(!win.isFullScreen());
     else if (key === 'escape') { liveContents()?.stop(); if (win.isFullScreen()) win.setFullScreen(false); shortcut('escape'); }
@@ -390,31 +402,67 @@ function createView(tab) {
     if (tab.id === activeId) { findResult = { matches: result.matches, activeMatchOrdinal: result.activeMatchOrdinal }; broadcast(); }
   });
   contents.on('context-menu', (_event, params) => {
-    const entries = [];
-    const link = safeWebURL(params.linkURL);
-    if (link) entries.push({ label: 'Open link in new tab', enabled: tabs.length < 50, click: () => createTab(link, tab.private, false, false, tab.privateMode === 'tor') });
-    if (params.selectionText) entries.push({ role: 'copy' });
-    if (params.isEditable) entries.push({ role: 'cut' }, { role: 'paste' }, { role: 'selectAll' });
-    if (entries.length) entries.push({ type: 'separator' });
-    entries.push({ label: 'Back', enabled: contents.navigationHistory.canGoBack(), click: () => contents.navigationHistory.goBack() },
-      { label: 'Forward', enabled: contents.navigationHistory.canGoForward(), click: () => contents.navigationHistory.goForward() },
-      { label: 'Reload', click: () => contents.reload() });
-    Menu.buildFromTemplate(entries).popup({ window: win });
+    contents.focus();
+    Menu.buildFromTemplate(pageMenuTemplate(tab, params)).popup({ window: win });
   });
   return contents;
 }
 
-function createTab(value = NEW_TAB, isPrivate = false, background = false, deferLoad = false, isTor = false) {
+function pageMenuTemplate(tab, params) {
+  const contents = liveContents(tab);
+  if (!contents) return [];
+  const entries = [];
+  const usePage = action => () => { if (tabs.includes(tab) && liveContents(tab) === contents) action(); };
+  const link = safeWebURL(params.linkURL);
+  if (link) entries.push(
+    { label:'Open link in new tab', enabled:tabs.length < 50, click:usePage(() => createTab(link, tab.private, true, false, tab.privateMode === 'tor')) },
+    { label:'Open link and switch to tab', enabled:tabs.length < 50, click:usePage(() => createTab(link, tab.private, false, false, tab.privateMode === 'tor')) },
+    { label:'Copy link address', click:usePage(() => clipboard.writeText(link)) }
+  );
+  const image = params.mediaType === 'image' && safeWebURL(params.srcURL);
+  if (image) entries.push({label:'Copy image address', click:usePage(() => clipboard.writeText(image))});
+  if (entries.length && (params.isEditable || params.selectionText)) entries.push({type:'separator'});
+  if (params.isEditable) {
+    if (params.misspelledWord && Array.isArray(params.dictionarySuggestions)) {
+      for (const suggestion of params.dictionarySuggestions.slice(0, 5)) if (typeof suggestion === 'string' && suggestion.length <= 100) {
+        entries.push({label:suggestion, click:usePage(() => contents.replaceMisspelling(suggestion))});
+      }
+      if (params.dictionarySuggestions.length) entries.push({type:'separator'});
+    }
+    const flags = params.editFlags || {};
+    entries.push(
+      {label:'Undo', enabled:Boolean(flags.canUndo), click:usePage(() => contents.undo())},
+      {label:'Redo', enabled:Boolean(flags.canRedo), click:usePage(() => contents.redo())},
+      {type:'separator'},
+      {label:'Cut', enabled:Boolean(flags.canCut), click:usePage(() => contents.cut())},
+      {label:'Copy', enabled:Boolean(flags.canCopy), click:usePage(() => contents.copy())},
+      {label:'Paste', enabled:Boolean(flags.canPaste), click:usePage(() => contents.paste())},
+      {label:'Select all', enabled:Boolean(flags.canSelectAll), click:usePage(() => contents.selectAll())}
+    );
+  } else if (params.selectionText) entries.push({label:'Copy', click:usePage(() => contents.copy())});
+  if (entries.length) entries.push({type:'separator'});
+  entries.push(
+    {label:'Back', enabled:contents.navigationHistory.canGoBack(), click:usePage(() => { switchTab(tab.id); goHistory('back'); })},
+    {label:'Forward', enabled:contents.navigationHistory.canGoForward(), click:usePage(() => { switchTab(tab.id); goHistory('forward'); })},
+    {label:'Reload', click:usePage(() => { switchTab(tab.id); reloadCurrent(); })}
+  );
+  return entries;
+}
+
+function createTab(value = NEW_TAB, isPrivate = false, background = false, deferLoad = false, isTor = false, options = {}) {
   if (tabs.length >= 50) throw new Error('You have 50 tabs open. Close a tab before opening another.');
   const url = normalizeAddress(value, store.settings.searchEngine);
   isPrivate = Boolean(isPrivate || isTor);
   const tab = { id: randomUUID(), title: isTor ? 'Tor private tab' : isPrivate ? 'Private tab' : 'New tab', url: NEW_TAB, private: isPrivate,
     privateMode: isTor ? 'tor' : 'device', networkStatus: isTor ? 'connecting' : null,
-    partition: isTor ? torPartition : isPrivate ? privatePartition : 'persist:turbobrowser', loading: false, error: '', view: null, lazy: false, muted: false, favicon: '', navigationId: 0 };
-  tabs.push(tab);
-  if (!background || !activeId) activeId = tab.id;
-  overlayOpen = false;
-  if (url !== NEW_TAB && deferLoad && background && tab.id !== activeId) {
+    partition: isTor ? torPartition : isPrivate ? privatePartition : 'persist:turbobrowser', loading: false, error: '', view: null, lazy: false, muted: false, favicon: '', navigationId: 0, pinned:options.pinned === true };
+  if (tab.pinned) tabs.splice(tabs.filter(candidate => candidate.pinned).length, 0, tab);
+  else tabs.push(tab);
+  if ((!background || !activeId) && !restoringSession) {
+    activeId = tab.id; if (!tab.private) lastRegularId = tab.id;
+    overlayOpen = false; dismissAddressPopup();
+  }
+  if (url !== NEW_TAB && deferLoad && tab.id !== activeId) {
     tab.url = url; tab.title = new URL(url).hostname; tab.lazy = true;
   } else if (url !== NEW_TAB) navigateTab(tab, url);
   else if (isTor) void ensureTorSession(tab).catch(() => {});
@@ -423,11 +471,12 @@ function createTab(value = NEW_TAB, isPrivate = false, background = false, defer
 }
 
 function navigateTab(tab, value) {
+  if (!tab) return;
   const url = normalizeAddress(value, store.settings.searchEngine);
-  tab.error = ''; tab.lazy = false; findResult = null;
+  tab.error = ''; tab.lazy = false;
   const navigationId = ++tab.navigationId;
   tab.faviconController?.abort(); tab.faviconController = null; tab.favicon = '';
-  overlayOpen = false;
+  if (tab.id === activeId) { liveContents(tab)?.stopFindInPage('clearSelection'); overlayOpen = false; dismissAddressPopup(); findResult = null; }
   if (url === NEW_TAB) {
     const contents = liveContents(tab);
     contents?.stop();
@@ -455,9 +504,11 @@ function navigateTab(tab, value) {
 function switchTab(id) {
   const tab = tabs.find(candidate => candidate.id === id);
   if (!tab) return;
-  activeId = id; overlayOpen = false; findResult = null;
+  if (activeId !== id) { liveContents()?.stopFindInPage('clearSelection'); findResult = null; }
+  activeId = id; if (!tab.private) lastRegularId = id;
+  overlayOpen = false; dismissAddressPopup();
   if (tab.lazy) navigateTab(tab, tab.url);
-  layout(); broadcast();
+  schedulePersist(); layout(); broadcast();
   if (tab.url !== NEW_TAB && !tab.error) liveContents(tab)?.focus();
 }
 function cycleTab(offset) {
@@ -469,7 +520,7 @@ function closeTab(id) {
   if (index < 0) return;
   const tab = tabs[index];
   tab.faviconController?.abort();
-  if (!tab.private) { recentlyClosed.unshift({url:tab.url}); recentlyClosed.splice(20); }
+  if (!tab.private) { recentlyClosed.unshift({url:tab.url, pinned:Boolean(tab.pinned)}); recentlyClosed.splice(20); }
   tabs.splice(index, 1);
   if (tab.view) {
     win.contentView.removeChildView(tab.view);
@@ -489,7 +540,27 @@ function closeTab(id) {
   else if (activeId === id) switchTab(tabs[Math.min(index, tabs.length - 1)].id);
   schedulePersist(); layout(); broadcast();
 }
-function reopenTab() { if (tabs.length >= 50) return; const entry = recentlyClosed.shift(); if (entry) createTab(entry.url); }
+function reopenTab() { if (tabs.length >= 50) return; const entry = recentlyClosed.shift(); if (entry) createTab(entry.url, false, false, false, false, {pinned:entry.pinned}); }
+function pinTab(id = activeId, pinned) {
+  const index = tabs.findIndex(candidate => candidate.id === id);
+  if (index < 0) return;
+  const tab = tabs[index];
+  const next = typeof pinned === 'boolean' ? pinned : !tab.pinned;
+  if (tab.pinned === next) return;
+  tabs.splice(index, 1); tab.pinned = next;
+  tabs.splice(tabs.filter(candidate => candidate.pinned).length, 0, tab);
+  schedulePersist(); broadcast();
+}
+function moveTab(id, index) {
+  const previous = tabs.findIndex(candidate => candidate.id === id);
+  if (previous < 0 || !Number.isInteger(index)) return;
+  const tab = tabs[previous];
+  const pinnedCount = tabs.filter(candidate => candidate.pinned).length;
+  const next = Math.max(tab.pinned ? 0 : pinnedCount, Math.min(tab.pinned ? pinnedCount - 1 : tabs.length - 1, index));
+  if (next === previous) return;
+  tabs.splice(previous, 1); tabs.splice(next, 0, tab);
+  schedulePersist(); broadcast();
+}
 function muteTab(id = activeId, muted) {
   const tab = tabs.find(candidate => candidate.id === id);
   if (!tab) return;
@@ -508,9 +579,12 @@ function showTabMenu(id) {
   const tab = tabs.find(candidate => candidate.id === id);
   if (!tab) return;
   Menu.buildFromTemplate([
+    { label: tab.pinned ? 'Unpin tab' : 'Pin tab', click: () => pinTab(tab.id) },
     { label: 'Duplicate tab', enabled: tabs.length < 50, click: () => duplicateTab(tab.id) },
     { label: tab.muted ? 'Unmute tab' : 'Mute tab', click: () => muteTab(tab.id) },
     { label: 'Reload tab', enabled: tab.url !== NEW_TAB, click: () => { const contents = liveContents(tab); if (contents) contents.reload(); else navigateTab(tab, tab.url); } },
+    { label:'Move tab left', enabled:tabs.findIndex(item => item.id === tab.id) > (tab.pinned ? 0 : tabs.filter(item => item.pinned).length), click:() => moveTab(tab.id, tabs.findIndex(item => item.id === tab.id) - 1) },
+    { label:'Move tab right', enabled:tabs.findIndex(item => item.id === tab.id) < (tab.pinned ? tabs.filter(item => item.pinned).length - 1 : tabs.length - 1), click:() => moveTab(tab.id, tabs.findIndex(item => item.id === tab.id) + 1) },
     { type: 'separator' },
     { label: 'Close tab', click: () => closeTab(tab.id) }
   ]).popup({ window: win });
@@ -529,11 +603,12 @@ function goHistory(direction) {
     if (tab.url === 'about:blank') { tab.url = NEW_TAB; tab.title = tab.private ? 'Private tab' : 'New tab'; }
     nav.goForward();
   }
-  overlayOpen = false; layout(); broadcast();
+  overlayOpen = false; dismissAddressPopup(); layout(); broadcast();
 }
 function reloadCurrent(ignoreCache = false) {
   const tab = currentTab();
   if (!tab) return;
+  dismissAddressPopup();
   if (tab.url === NEW_TAB) {
     if (tab.privateMode === 'tor') { tab.error = ''; void ensureTorSession(tab).catch(() => {}); }
     return;
@@ -571,6 +646,9 @@ async function command(action, payload = {}) {
     case 'mute-tab': muteTab(data.id || activeId, data.muted); break;
     case 'duplicate-tab': duplicateTab(data.id || activeId); break;
     case 'tab-menu': showTabMenu(data.id || activeId); break;
+    case 'pin-tab': pinTab(data.id || activeId, data.pinned); break;
+    case 'move-tab': moveTab(data.id || activeId, data.index); break;
+    case 'set-address-popup': addressPopupHeight = !overlayOpen && Number.isFinite(data.height) ? Math.max(0, Math.min(330, Math.trunc(data.height))) : 0; layout(); break;
     case 'back': goHistory('back'); break;
     case 'forward': goHistory('forward'); break;
     case 'reload': reloadCurrent(); break;
@@ -580,7 +658,7 @@ async function command(action, payload = {}) {
     case 'remove-bookmark': store.bookmarks = store.bookmarks.filter(bookmark => bookmark.url !== data.url); schedulePersist(); break;
     case 'clear-history': store.history = []; schedulePersist(); break;
     case 'settings': store.settings = sanitizeSettings({...store.settings, ...data}); nativeTheme.themeSource = store.settings.theme; schedulePersist(); break;
-    case 'set-overlay': overlayOpen = data.open === true; layout(); break;
+    case 'set-overlay': overlayOpen = data.open === true; if (overlayOpen) dismissAddressPopup(); layout(); break;
     case 'open-download': {
       const download = downloads.find(item => item.id === data.id && item.state === 'completed');
       if (download?.path && fs.existsSync(download.path)) shell.showItemInFolder(download.path);
@@ -642,7 +720,16 @@ async function createWindow() {
   win.on('closed', () => { win = null; });
   win.once('ready-to-show', () => { if (win && !win.isDestroyed()) win.show(); });
   await win.loadFile(path.join(__dirname, 'shell.html'));
-  for (const url of startupURLs(store, smokeMode)) createTab(url, false, tabs.length > 0, true);
+  const plan = startupPlan(store, smokeMode);
+  let selected;
+  restoringSession = true;
+  try {
+    for (const entry of plan) {
+      const tab = createTab(entry.url, false, true, true, false, {pinned:entry.pinned});
+      if (entry.active) selected = tab;
+    }
+  } finally { restoringSession = false; }
+  switchTab((selected || tabs[0]).id);
   broadcast();
 }
 
@@ -652,6 +739,11 @@ ipcMain.handle('turbo:command', (event, action, payload) => {
 });
 
 Menu.setApplicationMenu(null);
+app.on('second-instance', () => {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show(); win.focus();
+});
 app.whenReady().then(async () => {
   loadProfile();
   nativeTheme.themeSource = store.settings.theme;
@@ -733,6 +825,53 @@ async function runSmokeTest() {
     assert.equal(requests.get('/deferred-one'), 1); assert.equal(requests.has('/deferred-two'), false);
     closeTab(deferredOne.id); closeTab(deferredTwo.id); switchTab(first.id);
     checks.push('Restored background tabs allocate no renderer or requests until their first activation');
+    const pinOne = createTab(NEW_TAB, false, true);
+    const pinTwo = createTab(NEW_TAB, false, true);
+    pinTab(pinOne.id, true); pinTab(pinTwo.id, true);
+    assert.deepEqual(tabs.slice(0, 2).map(tab => tab.id), [pinOne.id, pinTwo.id]);
+    moveTab(pinTwo.id, 0);
+    assert.deepEqual(tabs.slice(0, 2).map(tab => tab.id), [pinTwo.id, pinOne.id]);
+    moveTab(first.id, 0);
+    assert.equal(tabs[2].id, first.id, 'an unpinned tab cannot enter the pinned group');
+    moveTab(pinTwo.id, 999);
+    assert.equal(tabs[1].id, pinTwo.id, 'a pinned tab cannot leave the pinned group');
+    persist();
+    const pinSnapshot = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+    assert.equal(pinSnapshot.tabs[0].pinned, true);
+    assert.equal(pinSnapshot.tabs.find(tab => tab.active).url, first.url);
+    closeTab(pinOne.id); closeTab(pinTwo.id); switchTab(first.id);
+    checks.push('Pinned tabs stay ordered, tab moves respect pin groups, and the selected regular tab is saved');
+    await command('set-address-popup', {height:190});
+    assert.equal(first.view.getBounds().y, 296);
+    await command('set-address-popup', {height:9999});
+    assert.equal(addressPopupHeight, 330);
+    await command('set-address-popup', {height:NaN});
+    assert.equal(first.view.getBounds().y, 106);
+    const popupEpoch = addressPopupEpoch;
+    await command('set-address-popup', {height:150});
+    assert.equal(addressPopupEpoch, popupEpoch, 'local popup layout updates cannot dismiss their own suggestions');
+    switchTab(first.id);
+    assert.equal(addressPopupHeight, 0); assert.ok(addressPopupEpoch > popupEpoch, 'selecting the same tab dismisses the popup even without a URL change');
+    await command('set-overlay', {open:true});
+    const background = createTab(`${origin}/background`, false, true);
+    await waitFor(() => !background.loading, 'background page while settings overlay is open');
+    assert.equal(activeId, first.id); assert.equal(overlayOpen, true);
+    assert.equal(first.view.getVisible(), false); assert.equal(background.view.getVisible(), false);
+    closeTab(background.id); await command('set-overlay', {open:false});
+    checks.push('Address suggestions reserve native page space and background links preserve the open browser panel');
+    const findTarget = createTab(NEW_TAB, false, true);
+    await command('find', {text:'Rendered'});
+    await waitFor(() => findResult?.matches === 1, 'find current document text');
+    switchTab(findTarget.id);
+    assert.equal(findResult, null);
+    assert.equal(await contents.executeJavaScript('window.getSelection().toString()'), '', 'leaving a page clears its old find selection');
+    switchTab(first.id); closeTab(findTarget.id);
+    const reloadEpoch = addressPopupEpoch;
+    await command('set-address-popup', {height:160});
+    reloadCurrent();
+    assert.equal(addressPopupHeight, 0); assert.ok(addressPopupEpoch > reloadEpoch);
+    await waitFor(() => !first.loading && !first.error, 'same-address reload after dismissing suggestions');
+    checks.push('Same-address actions dismiss suggestions by epoch and switching tabs clears the old find selection');
     navigateTab(first, `${origin}/two`);
     await waitFor(() => !first.loading && first.title === 'Turbo Two', 'navigate second page');
     assert.equal(contents.navigationHistory.canGoBack(), true);
@@ -762,10 +901,20 @@ async function runSmokeTest() {
     const privateTab = createTab(`${origin}/private`, true);
     await waitFor(() => !privateTab.loading && !privateTab.error, 'private tab');
     assert.notEqual(liveContents(privateTab).session, contents.session);
+    const privateMenu = pageMenuTemplate(privateTab, {linkURL:`${origin}/private-link`, selectionText:'', isEditable:false});
+    privateMenu.find(entry => entry.label === 'Open link in new tab').click();
+    const privateLink = tabs[tabs.length - 1];
+    await waitFor(() => !privateLink.loading && !privateLink.error, 'private context-menu background link');
+    assert.equal(activeId, privateTab.id); assert.equal(privateLink.private, true);
+    assert.equal(privateLink.partition, privateTab.partition); assert.equal(privateLink.privateMode, privateTab.privateMode);
+    assert.equal(pageMenuTemplate(privateTab,{linkURL:'javascript:alert(1)'}).some(entry => /link/.test(entry.label || '')), false);
     assert.equal(store.history.some(entry => entry.url === `${origin}/private`), false);
     persist();
     assert.equal(JSON.parse(fs.readFileSync(profilePath, 'utf8')).tabs.some(entry => entry.url === `${origin}/private`), false);
+    assert.equal(JSON.parse(fs.readFileSync(profilePath, 'utf8')).tabs.some(entry => entry.url === `${origin}/private-link`), false);
+    closeTab(privateLink.id);
     checks.push('Private tabs use a separate in-memory session and never persist history or tab URLs');
+    checks.push('Page context-menu links preserve private sessions, remain in the background and reject executable addresses');
     closeTab(privateTab.id); switchTab(first.id);
     const probe = require('node:net').createServer();
     await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
@@ -834,7 +983,7 @@ async function runSmokeTest() {
       await new Promise(resolve => setTimeout(resolve, 300));
       fs.writeFileSync(path.join(outputDir,'browser-newtab.png'), (await win.webContents.capturePage()).toPNG());
     }
-    finishSmoke({ passed:true, checks, versions:process.versions, profile:app.getPath('userData') }, 0);
+    finishSmoke({ passed:true, checks, versions:process.versions, appVersion:app.getVersion(), packaged:app.isPackaged, profile:app.getPath('userData') }, 0);
   } catch (error) { finishSmoke({passed:false,checks,error:error.stack || String(error)},1); }
   finally { server?.close(); }
 }

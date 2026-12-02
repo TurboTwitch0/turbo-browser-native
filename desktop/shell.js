@@ -7,6 +7,12 @@ let toastTimer;
 let panelSnapshot = '';
 let tabsSnapshot = '';
 let bookmarksSnapshot = '';
+let addressTyped = false;
+let addressSuggestions = [];
+let addressSelection = -1;
+let addressPopupHeight = 0;
+let addressPopupEpoch = 0;
+let draggedTabId = null;
 const shownStorageErrors = new Set();
 const tabNodes = new Map();
 const shortcuts = [
@@ -21,8 +27,65 @@ const active = () => state.tabs.find(tab=>tab.id===state.activeId);
 const hostname = (value) => { try {return new URL(value).hostname.replace(/^www\./,'');} catch{return value;} };
 const bind = (id,action,payload) => $(id).addEventListener('click',()=>command(action,payload));
 
+function suggestionURL(value) {
+  try {const url=new URL(value);return ['https:','http:'].includes(url.protocol)&&!url.username&&!url.password?url.href:null;}catch{return null;}
+}
+function setAddressPopup(height) {
+  const next=Math.max(0,Math.min(330,Math.ceil(height)));
+  if(next===addressPopupHeight)return;
+  addressPopupHeight=next;
+  // The native page gets its own bounds below the popup. Never hide a settings
+  // overlay or make the trusted shell fetch remote suggestion data.
+  api.command('set-address-popup',{height:next}).catch(error=>notify(error.message||'Address suggestions are unavailable.'));
+}
+function hideSuggestions() {
+  addressTyped=false;addressSuggestions=[];addressSelection=-1;
+  $('address-suggestions').hidden=true;$('address-options').replaceChildren();
+  $('address').setAttribute('aria-expanded','false');$('address').removeAttribute('aria-activedescendant');
+  setAddressPopup(0);
+}
+function selectSuggestion(index) {
+  addressSelection=index;
+  for(const [position,node] of Array.from($('address-options').children).entries())node.setAttribute('aria-selected',String(position===index));
+  if(index>=0)$('address').setAttribute('aria-activedescendant','address-option-'+index);else $('address').removeAttribute('aria-activedescendant');
+}
+async function chooseSuggestion(index) {
+  const item=addressSuggestions[index];if(!item)return;
+  hideSuggestions();
+  if(item.tabId){await closePanel();await closeFind();await command('switch-tab',{id:item.tabId});$('address').blur();await command('focus-page');}
+  else await navigate(item.url);
+}
+function updateSuggestions() {
+  const input=$('address');const query=input.value.trim().toLocaleLowerCase();
+  if(!addressTyped||document.activeElement!==input||!query||panel){hideSuggestions();return;}
+  const page=active();const candidates=[];const seen=new Set();
+  const add=(item,kind,tabId)=>{
+    const url=suggestionURL(item.url);if(!url||seen.has(url))return;
+    const title=String(item.title||hostname(url));
+    if(!query.split(/\s+/).every(word=>(title+' '+url).toLocaleLowerCase().includes(word)))return;
+    seen.add(url);candidates.push({url,title,kind,tabId});
+  };
+  // A private session never offers regular history or tabs from other modes.
+  for(const tab of state.tabs)if(tab.id!==page?.id&&Boolean(tab.private)===Boolean(page?.private)&&(!page?.private||tab.privateMode===page.privateMode))add(tab,'Switch to tab',tab.id);
+  for(const bookmark of state.bookmarks)add(bookmark,'Bookmark');
+  if(!page?.private)for(const history of state.history)add(history,'History');
+  addressSuggestions=candidates.slice(0,6);addressSelection=-1;
+  const list=$('address-options');list.replaceChildren();
+  if(!addressSuggestions.length){$('address-suggestions').hidden=true;input.setAttribute('aria-expanded','false');input.removeAttribute('aria-activedescendant');setAddressPopup(0);return;}
+  addressSuggestions.forEach((item,index)=>{
+    const row=el('button','address-option');row.type='button';row.id='address-option-'+index;row.tabIndex=-1;
+    row.setAttribute('role','option');row.setAttribute('aria-selected','false');
+    const text=el('span','suggestion-text');text.append(el('strong','',item.title),el('small','',item.url));
+    row.append(el('span','suggestion-symbol',item.tabId?'▣':item.kind==='Bookmark'?'☆':'↶'),text,el('span','suggestion-kind',item.kind));
+    row.addEventListener('mousedown',event=>event.preventDefault());row.addEventListener('click',()=>chooseSuggestion(index));
+    row.addEventListener('pointermove',()=>selectSuggestion(index));list.append(row);
+  });
+  input.removeAttribute('aria-activedescendant');input.setAttribute('aria-expanded','true');$('address-suggestions').hidden=false;
+  setAddressPopup($('address-suggestions').getBoundingClientRect().height);
+}
+
 function renderTabs() {
-  const snapshot=JSON.stringify([state.activeId,state.tabs.map(item=>[item.id,item.title,item.url,item.loading,item.private,item.favicon,item.muted,item.suspended,item.privateMode,item.networkStatus])]);
+  const snapshot=JSON.stringify([state.activeId,state.tabs.map(item=>[item.id,item.title,item.url,item.loading,item.private,item.favicon,item.muted,item.audible,item.pinned,item.suspended,item.privateMode,item.networkStatus])]);
   if(snapshot===tabsSnapshot) return;
   tabsSnapshot=snapshot;
   const container=$('tabs');
@@ -32,38 +95,58 @@ function renderTabs() {
     let entry=tabNodes.get(item.id);
     if(!entry) {
       const id=item.id;
-      const node=el('div','tab');node.setAttribute('role','tab');
+      const node=el('div','tab');node.setAttribute('role','tab');node.draggable=true;
       const symbol=el('span','tab-symbol');symbol.setAttribute('aria-hidden','true');
       const title=el('span','tab-title');
       const mute=el('button','tab-mute','🔇');mute.title='Unmute tab';mute.setAttribute('aria-label','Unmute tab');
-      mute.addEventListener('click',event=>{event.stopPropagation();command('mute-tab',{id,muted:false});});
+      mute.addEventListener('click',event=>{event.stopPropagation();const tab=state.tabs.find(item=>item.id===id);command('mute-tab',{id,muted:!tab?.muted});});
       const close=el('button','tab-close','×');
       close.addEventListener('click',event=>{event.stopPropagation();command('close-tab',{id});});
       node.append(symbol,title,mute,close);
       node.addEventListener('click',()=>command('switch-tab',{id}));
       node.addEventListener('auxclick',event=>{if(event.button===1){event.preventDefault();command('close-tab',{id});}});
       node.addEventListener('contextmenu',event=>{event.preventDefault();command('tab-menu',{id});});
+      node.addEventListener('dragstart',event=>{
+        if(event.target.closest('button')){event.preventDefault();return;}
+        draggedTabId=id;node.classList.add('is-dragging');event.dataTransfer.effectAllowed='move';event.dataTransfer.setData('text/plain','TurboBrowser tab');
+      });
+      node.addEventListener('dragend',()=>{draggedTabId=null;document.querySelectorAll('.tab').forEach(tab=>tab.classList.remove('is-dragging','drop-target'));});
+      node.addEventListener('dragover',event=>{
+        const source=state.tabs.find(tab=>tab.id===draggedTabId);const target=state.tabs.find(tab=>tab.id===id);
+        if(source&&target&&source.id!==id&&Boolean(source.pinned)===Boolean(target.pinned)){event.preventDefault();event.dataTransfer.dropEffect='move';node.classList.add('drop-target');}
+      });
+      node.addEventListener('dragleave',()=>node.classList.remove('drop-target'));
+      node.addEventListener('drop',event=>{
+        event.preventDefault();node.classList.remove('drop-target');
+        const source=state.tabs.find(tab=>tab.id===draggedTabId);const target=state.tabs.find(tab=>tab.id===id);
+        if(source&&target&&source.id!==id&&Boolean(source.pinned)===Boolean(target.pinned))command('move-tab',{id:source.id,index:state.tabs.indexOf(target)});
+        draggedTabId=null;
+      });
       node.addEventListener('keydown',event=>{
         if(event.target!==node) return;
         if(event.key==='Enter'||event.key===' '){event.preventDefault();command('switch-tab',{id});}
         if(event.key==='ArrowRight'||event.key==='ArrowLeft'){
           event.preventDefault();const current=state.tabs.findIndex(tab=>tab.id===id);
+          if(event.altKey&&event.shiftKey){command('move-tab',{id,index:current+(event.key==='ArrowRight'?1:-1)}).then(()=>tabNodes.get(id)?.node.focus());return;}
           const next=state.tabs[(current+(event.key==='ArrowRight'?1:-1)+state.tabs.length)%state.tabs.length];
           if(next) command('switch-tab',{id:next.id}).then(()=>tabNodes.get(next.id)?.node.focus());
         }
+        if(event.key==='Delete'){event.preventDefault();command('close-tab',{id});}
         if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();command('tab-menu',{id});}
       });
       entry={node,symbol,title,mute,close,snapshot:''};tabNodes.set(id,entry);
     }
     const selected=item.id===state.activeId;
-    const itemSnapshot=JSON.stringify([item.title,item.url,item.loading,item.private,item.favicon,item.muted,item.suspended,item.privateMode,item.networkStatus,selected]);
+    const itemSnapshot=JSON.stringify([item.title,item.url,item.loading,item.private,item.favicon,item.muted,item.audible,item.pinned,item.suspended,item.privateMode,item.networkStatus,selected]);
     if(entry.snapshot!==itemSnapshot) {
       entry.snapshot=itemSnapshot;
-      entry.node.className='tab'+(item.loading?' is-loading':'')+(item.private?' is-private':'')+(item.privateMode==='tor'?' is-tor':'')+(item.suspended?' is-suspended':'');
+      entry.node.className='tab'+(item.loading?' is-loading':'')+(item.private?' is-private':'')+(item.privateMode==='tor'?' is-tor':'')+(item.suspended?' is-suspended':'')+(item.pinned?' is-pinned':'');
       entry.node.setAttribute('aria-selected',String(selected));entry.node.tabIndex=selected?0:-1;
+      entry.node.setAttribute('aria-label',(item.title||'New tab')+(item.pinned?', pinned':'')+(item.muted?', muted':item.audible?', playing audio':''));
       const privacyTitle=item.privateMode==='tor'?(item.networkStatus==='connected'?'Tor routed · Your network can still see Tor in use':item.networkStatus==='error'?'Tor unavailable · Page traffic blocked':'Tor connecting · Waiting before browsing'):item.private?'Device private · Your network can still see traffic':'';
-      entry.node.title=(item.title||'New tab')+'\n'+item.url+(privacyTitle?'\n'+privacyTitle:'')+(item.muted?'\nMuted':'');
-      entry.title.textContent=item.title||'New tab';entry.mute.hidden=!item.muted;
+      entry.node.title=(item.title||'New tab')+'\n'+item.url+(item.pinned?'\nPinned · right-click to unpin':'')+(privacyTitle?'\n'+privacyTitle:'')+(item.muted?'\nMuted':item.audible?'\nPlaying audio':'');
+      entry.title.textContent=item.title||'New tab';entry.mute.hidden=!item.muted&&!item.audible;
+      entry.mute.textContent=item.muted?'🔇':'🔊';entry.mute.title=item.muted?'Unmute tab':'Mute tab';entry.mute.setAttribute('aria-label',entry.mute.title);
       entry.close.setAttribute('aria-label','Close '+(item.title||'tab'));
       const favicon=!item.private&&!item.loading&&/^data:image\/(png|jpeg|gif|webp);base64,/i.test(item.favicon||'')?item.favicon:null;
       if(favicon) {
@@ -79,6 +162,13 @@ function renderTabs() {
 }
 
 function render(next) {
+  const epoch=Number.isSafeInteger(next.addressPopupEpoch)?next.addressPopupEpoch:0;
+  // Height updates can arrive after another browser action. Only an explicit
+  // main-process dismissal closes the local popup; an old height=0 reply does
+  // not erase the first suggestion list or a newly typed query.
+  if(epoch>addressPopupEpoch){addressPopupEpoch=epoch;hideSuggestions();}
+  const previous=active();const following=next.tabs.find(tab=>tab.id===next.activeId);
+  if(previous&&(previous.id!==following?.id||previous.url!==following?.url||previous.private!==following?.private||previous.privateMode!==following?.privateMode)){hideSuggestions();$('findbar').hidden=true;$('find-count').textContent='';}
   state=next;
   if(panel && state.overlayOpen===false) { panel=null; $('overlay').hidden=true; }
   const tab=active();
@@ -88,7 +178,7 @@ function render(next) {
   document.documentElement.dataset.theme=state.settings.theme;
   document.title=(tab?.title||'New tab')+' — TurboBrowser';
   renderTabs();
-  if(document.activeElement!==$('address')) $('address').value=tab?.url==='turbo://newtab'?'':tab?.url||'';
+  if(document.activeElement!==$('address')||previous?.id!==tab?.id) $('address').value=tab?.url==='turbo://newtab'?'':tab?.url||'';
   $('back').disabled=!tab?.canGoBack; $('forward').disabled=!tab?.canGoForward;
   $('reload').textContent=tab?.loading?'×':'↻'; $('reload').setAttribute('aria-label',tab?.loading?'Stop loading':'Reload');
   $('load-progress').hidden=!tab?.loading;
@@ -121,7 +211,7 @@ function render(next) {
   }
   $('engine').value=state.settings.searchEngine;
   $('engine-version').textContent='CHROMIUM '+(state.versions?.chromium?.split('.')[0]||'POWERED');
-  $('app-version').textContent=state.versions?.app||'0.3.0';
+  $('app-version').textContent=state.versions?.app||'0.4.0';
   $('maximize').textContent=state.isMaximized?'❐':'□';
   $('maximize').setAttribute('aria-label',state.isMaximized?'Restore window':'Maximize');
   const nextBookmarks=JSON.stringify(state.bookmarks.slice(0,6));
@@ -131,19 +221,20 @@ function render(next) {
     if(!bookmarks.length) {const hint=el('p','bookmark-hint','Good finds belong here. Press ');hint.append(el('kbd','','Ctrl D'),document.createTextNode(' to save a page.'));bookmarks.push(hint);}
     $('home-bookmarks').replaceChildren(...bookmarks);
   }
-  if(state.findResult) $('find-count').textContent=state.findResult.matches?state.findResult.activeMatchOrdinal+'/'+state.findResult.matches:'0 matches';
+  $('find-count').textContent=state.findResult?(state.findResult.matches?state.findResult.activeMatchOrdinal+'/'+state.findResult.matches:'0 matches'):'';
   if(panel) {const snapshot=JSON.stringify([panel,state[panel],state.settings,state.storageError,tab?.id,tab?.url,tab?.zoom,tab?.privateMode,tab?.networkStatus]);if(snapshot!==panelSnapshot){panelSnapshot=snapshot;renderPanel();}}
   if(state.storageError && !shownStorageErrors.has(state.storageError)) {shownStorageErrors.add(state.storageError);notify(state.storageError);}
 }
 
 async function navigate(value) {
   if(!value?.trim()) return;
+  hideSuggestions();
   await closePanel(); await closeFind(); await command('navigate',{value});
   $('address').blur(); $('search').value='';
 }
 function focusAddress() { $('address').focus(); $('address').select(); }
 async function openPanel(name) {
-  await closeFind(); panel=name; panelSnapshot=''; $('overlay').hidden=false;
+  hideSuggestions();await closeFind();if(panel!==name)$('panel-search').value='';panel=name;panelSnapshot='';$('overlay').hidden=false;
   await command('set-overlay',{open:true}); renderPanel();
   $('close-panel').focus();
 }
@@ -205,10 +296,10 @@ function renderSettings(content) {
   const restore=el('input');restore.type='checkbox';restore.id='restore-setting';restore.checked=!!state.settings.restoreSession;restore.addEventListener('change',()=>command('settings',{restoreSession:restore.checked}));setting('Pick up where you left off','Restore regular tab addresses when you reopen TurboBrowser. Background tabs load when you select them. Private tabs are never restored.',restore);
   const privateButton=el('button','setting-button','Open device-private tab');privateButton.id='private-setting';privateButton.addEventListener('click',async()=>{await closePanel();await command('new-tab',{private:true});focusAddress();});setting('Device-private browsing','Temporary session with no saved history. It does not hide your IP address or traffic from websites, your internet provider, or your network.',privateButton);
   const torButton=el('button','setting-button tor-setting','Open Tor private tab');torButton.id='tor-setting';torButton.addEventListener('click',async()=>{await closePanel();await command('new-tab',{private:true,tor:true});focusAddress();});setting('Tor private tabs','Route destination requests through Tor after it connects. Your network can see Tor in use; browsing may be slower. This is not the full Tor Browser and does not provide its anonymity guarantees.',torButton);
-  const about=el('div','about-card'); about.append(el('strong','','TurboBrowser '+(state.versions?.app||'0.3.0')),el('p','','Chromium '+(state.versions?.chromium||'')+' · Electron '+(state.versions?.electron||'')),el('p','','Pages render in this app’s own Chromium tabs. Bookmarks, history, and settings are stored on your device. Device-private tabs use a temporary session; they do not make you anonymous to websites or your network.'),el('p','','This build is unsigned and has no automatic updates. Websites request permission before using supported camera, microphone, location, or notification features. Some DRM video and sign-in services may be unavailable.'));
+  const about=el('div','about-card'); about.append(el('strong','','TurboBrowser '+(state.versions?.app||'0.4.0')),el('p','','Chromium '+(state.versions?.chromium||'')+' · Electron '+(state.versions?.electron||'')),el('p','','Pages render in this app’s own Chromium tabs. Bookmarks, history, and settings are stored on your device. Device-private tabs use a temporary session; they do not make you anonymous to websites or your network.'),el('p','','This build is unsigned and has no automatic updates. Websites request permission before using supported camera, microphone, location, or notification features. Some DRM video and sign-in services may be unavailable.'));
   const source=el('button','section-action','View source on GitHub ↗');source.addEventListener('click',()=>navigate('https://github.com/TurboTwitch0/turbo-browser-native'));about.append(source);content.append(about);
 }
-function openFind(){if(active()?.url==='turbo://newtab'||active()?.error) return;$('findbar').hidden=false;$('find-input').focus();$('find-input').select();}
+async function openFind(){const page=active();if(!page||page.url==='turbo://newtab'||page.error)return;hideSuggestions();await closePanel();$('findbar').hidden=false;$('find-input').focus();$('find-input').select();}
 async function closeFind(){const wasOpen=!$('findbar').hidden;$('findbar').hidden=true;if(wasOpen)await command('stop-find');}
 function find(forward=true){const text=$('find-input').value;if(text) command('find',{text,forward});else command('stop-find');}
 
@@ -216,6 +307,17 @@ for(const [name,url,initial] of shortcuts){const button=el('button','quicklink')
 $('address-form').addEventListener('submit',event=>{event.preventDefault();navigate($('address').value);});
 $('search-form').addEventListener('submit',event=>{event.preventDefault();navigate($('search').value);});
 $('address').addEventListener('focus',()=>{$('address').select();});
+$('address').addEventListener('input',()=>{addressTyped=true;updateSuggestions();});
+$('address').addEventListener('blur',()=>hideSuggestions());
+$('address').addEventListener('keydown',event=>{
+  if(event.isComposing)return;
+  if(event.key==='Tab'){hideSuggestions();return;}
+  if(event.key==='Escape'&&!$('address-suggestions').hidden){event.preventDefault();event.stopPropagation();hideSuggestions();return;}
+  if($('address-suggestions').hidden)return;
+  if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+    event.preventDefault();selectSuggestion((addressSelection+(event.key==='ArrowDown'?1:addressSelection<0?0:-1)+addressSuggestions.length)%addressSuggestions.length);
+  }else if(event.key==='Enter'&&addressSelection>=0){event.preventDefault();chooseSuggestion(addressSelection);}
+});
 $('engine').addEventListener('change',()=>command('settings',{searchEngine:$('engine').value}));
 bind('new-tab','new-tab');bind('back','back');bind('forward','forward');bind('home','home');bind('bookmark','bookmark');
 bind('minimize','minimize');bind('maximize','maximize');bind('close-window','close-window');bind('retry','reload');bind('error-home','home');
@@ -227,9 +329,10 @@ $('tor-private-tab').addEventListener('click',async()=>{await closePanel();await
 $('close-panel').addEventListener('click',closePanel);$('panel-search').addEventListener('input',renderPanel);
 $('find-input').addEventListener('input',()=>find());$('find-input').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();find(!event.shiftKey);}});
 $('find-next').addEventListener('click',()=>find());$('find-previous').addEventListener('click',()=>find(false));$('find-close').addEventListener('click',closeFind);
-document.addEventListener('keydown',event=>{if(event.key==='Escape'){closePanel();closeFind();$('address').blur();}});
+document.addEventListener('pointerdown',event=>{if(!event.target.closest('#address-form,#address-suggestions'))hideSuggestions();});
+document.addEventListener('keydown',event=>{if(event.key==='Escape'){hideSuggestions();closePanel();closeFind();$('address').blur();}});
 api.onState(render);
-api.onShortcut(action=>{if(action==='focus-address') focusAddress();if(action==='find') openFind();if(action==='history') openPanel('history');if(action==='downloads') openPanel('downloads');if(action==='toggle-bookmarks') panel==='bookmarks'?closePanel():openPanel('bookmarks');if(action==='escape'){closePanel();closeFind();$('address').blur();}});
+api.onShortcut(action=>{if(action==='focus-address') focusAddress();if(action==='find') openFind();if(action==='history') openPanel('history');if(action==='downloads') openPanel('downloads');if(action==='toggle-bookmarks') panel==='bookmarks'?closePanel():openPanel('bookmarks');if(action==='escape'){hideSuggestions();closePanel();closeFind();$('address').blur();}});
 command('get-state');
 function updateClock(){$('clock').textContent=new Date().toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'}).toUpperCase()+'  /  '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}
 updateClock();setInterval(updateClock,30000);

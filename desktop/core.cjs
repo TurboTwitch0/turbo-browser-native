@@ -69,7 +69,11 @@ function sanitizeStore(value) {
     .map(item => ({ url: safeWebURL(item.url), title: String(item.title || item.url).slice(0, 300), visitedAt: item.visitedAt }));
   const tabs = (Array.isArray(input.tabs) ? input.tabs : []).slice(0, 50)
     .filter(item => item && !item.private && (item.url === NEW_TAB || safeWebURL(item.url)))
-    .map(item => ({ url: item.url === NEW_TAB ? NEW_TAB : safeWebURL(item.url) }));
+    .map(item => ({ url: item.url === NEW_TAB ? NEW_TAB : safeWebURL(item.url), ...(item.pinned === true ? {pinned:true} : {}), ...(item.active === true ? {active:true} : {}) }));
+  // Pinned tabs form a stable prefix; retain only one selected regular tab.
+  const selected = tabs.find(tab => tab.active);
+  for (const tab of tabs) if (tab !== selected) delete tab.active;
+  tabs.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   return { settings: sanitizeSettings(input.settings), bookmarks, history, tabs };
 }
 
@@ -79,10 +83,17 @@ function isTrustedIPC(event, shellContents, shellURL) {
 }
 
 function startupURLs(value, testing = false) {
-  if (testing) return [NEW_TAB];
+  return startupPlan(value, testing).map(tab => tab.url);
+}
+
+function startupPlan(value, testing = false) {
+  if (testing) return [{url:NEW_TAB, pinned:false, active:true}];
   const profile = sanitizeStore(value);
-  if (profile.settings.restoreSession && profile.tabs.length) return profile.tabs.map(tab => tab.url);
-  return [START_PAGE];
+  if (profile.settings.restoreSession && profile.tabs.length) {
+    const selected = profile.tabs.find(tab => tab.active) || profile.tabs[0];
+    return profile.tabs.map(tab => ({url:tab.url, pinned:Boolean(tab.pinned), active:tab === selected}));
+  }
+  return [{url:START_PAGE, pinned:false, active:true}];
 }
 
 function rasterDataURL(bytes, contentType) {
@@ -104,4 +115,4 @@ async function configureTorProxy(browsingSession, port) {
   browsingSession.setSpellCheckerEnabled(false);
 }
 
-module.exports = { NEW_TAB, START_PAGE, ENGINES, DEFAULT_SETTINGS, safeWebURL, normalizeAddress, sanitizeSettings, sanitizeStore, isTrustedIPC, startupURLs, rasterDataURL, configureTorProxy };
+module.exports = { NEW_TAB, START_PAGE, ENGINES, DEFAULT_SETTINGS, safeWebURL, normalizeAddress, sanitizeSettings, sanitizeStore, isTrustedIPC, startupURLs, startupPlan, rasterDataURL, configureTorProxy };
